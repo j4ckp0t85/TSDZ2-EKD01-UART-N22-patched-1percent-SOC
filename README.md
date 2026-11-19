@@ -1,8 +1,8 @@
-# TSDZ2 / EKD01 N22: 1% Battery SOC
+# TSDZ2 / EKD01 N22: 1% Battery SOC and BLE Power
 
-This repository contains an experimental patch for one Tongsheng EKD01 display firmware: `EKD01_TB_N22` on the MT2502 platform. It changes how the N22 application interprets the battery value received from a compatible TSDZ2 controller, allowing the display and its BLE telemetry to report integer percentages instead of the stock 0-12 scale.
+This repository contains an experimental patch for one Tongsheng EKD01 display firmware: `EKD01_TB_N22` on the MT2502 platform. It changes how the N22 application interprets the battery value received from a compatible TSDZ2 controller, allowing the display and its BLE telemetry to report integer percentages instead of the stock 0-12 scale. It also forwards the display's filtered electrical power to compatible BLE clients in whole watts.
 
-This is a paired modification. It requires both the patched N22 display application in this repository and TSDZ2 motor firmware built with `EKD01_SOC_PERCENT_MODE` enabled. Neither side alone provides the intended result.
+This is a paired modification. It requires both the patched N22 display application in this repository and the [custom TSDZ2 motor firmware](https://github.com/j4ckp0t85/TSDZ2-Smart-EBike-EKD01), built with `EKD01_SOC_PERCENT_MODE` enabled. Neither side alone provides the intended 1% SOC result. For the BLE power extension, use [ApexDrive 2.3 or greater](https://github.com/j4ckp0t85/apex-drive) with a build that includes the N22 power-extension decoder; the version number alone does not identify whether an older 2.3 build includes it.
 
 > **Experimental firmware: use at your own risk.** Read the compatibility, backup, flashing, and disclaimer sections before using these files. This is not an official Tongsheng update or a universal EKD01 firmware.
 
@@ -23,24 +23,58 @@ If you find this patch useful and want to support ongoing reverse-engineering, r
 
 ## What Was Changed
 
-The stock N22 application handles the battery value as a 0-12 value and scales it for display/telemetry as approximately 8.33 percentage points per step. The patched application changes both battery callback paths: the custom callback used by the tested setup and the default callback. Each path is changed to accept values up to 100 and to use a scale of 1.0 instead of approximately 8.33333.
+The stock N22 application handles the battery value as a 0-12 value and scales it for display/telemetry as approximately 8.33 percentage points per step. The patch changes both battery callback paths: the custom callback used by the tested setup and the default callback. Both accept values up to 100 and retain direct integer percentages rather than scaling by approximately 8.33333.
 
 The offsets below are relative to the 4,403,404-byte N22 application file `EKD01_TB_PCB01_gsm_MT2502_S00.EKD01_TB_N22.bin`. Byte sequences are shown in file order. They are not offsets into the separate 8 MiB raw flash image. In the verified full-flash layout, add `0x50000` to an application offset to obtain its raw-flash offset. The application runtime base used during analysis was `0x10050000`.
 
-| Callback path | Application offset | Original bytes | Patched bytes | Effect |
+| Callback path | Application offset | Original bytes | Included bytes | Effect |
 | --- | ---: | --- | --- | --- |
 | Custom | `0x10DF0E` | `0C 28` | `64 28` | Change the compare limit from 12 to 100 |
 | Custom | `0x10DF12` | `0C 20` | `64 20` | Change the clamp value from 12 to 100 |
-| Custom | `0x10DF50` | `55 55 05 41` | `00 00 80 3F` | Change the float scale from about 8.33333 to 1.0 |
 | Default | `0x110FBA` | `0C 28` | `64 28` | Change the compare limit from 12 to 100 |
 | Default | `0x110FBE` | `0C 20` | `64 20` | Change the clamp value from 12 to 100 |
 | Default | `0x110FF8` | `55 55 05 41` | `00 00 80 3F` | Change the float scale from about 8.33333 to 1.0 |
 
-There are six patch sites and 12 changed byte positions in total. The two float constants are IEEE-754 single-precision values in little-endian byte order: `55 55 05 41` is approximately 8.33333 and `00 00 80 3F` is 1.0. The limits and scaling instructions were checked against the disassembled callback paths and executed in a controlled analysis harness; that is not a substitute for testing on other display revisions.
+The earlier SOC-only intermediate also replaced the custom float constant at `0x10DF50` with `00 00 80 3F` (1.0), for six sites and 12 changed byte positions overall. The included SOC + power image instead uses the already filtered integer directly in the custom callback, freeing its conversion code and constant for the power extension. The default callback retains its 1.0 scale. The included image differs by 50 byte positions from the SOC-only intermediate. These checks are not a substitute for testing other display revisions.
+
+## BLE Electrical Power
+
+The compatible controller sends filtered battery electrical power over UART in 10 W units. The N22 scales and smooths that input; the patch forwards the resulting display-side value, not mechanical output or rider power. The 21-byte primary BLE payload carries a marked seven-bit sample counter in payload byte 1 and unsigned little-endian whole watts in payload bytes 19-20. A compatible ApexDrive build reads the extension, including zero, and marks data unavailable if the sample counter remains unchanged for over three seconds. Stock and SOC-only displays do not provide this whole-watt extension.
+
+### Technical Insight
+
+The existing controller-to-display UART frame starts with `0x43`: byte 1 carries direct SOC (0-100 when enabled), byte 4 carries electrical power in 10 W units, and byte 8 is the additive checksum. The original custom N22 path scales the power byte and applies a rounded ten-sample moving average. The patch captures that resulting 16-bit value after the filter and preserves the original store to the display's state.
+
+The BLE primary frame keeps its existing 21-byte payload and checksum. The extension repurposes three bytes that the original builder set to zero; all offsets are zero-based:
+
+| Payload offset | Full frame offset | Extension value |
+| ---: | ---: | --- |
+| 1 | 8 | `0x80 \| (sequence & 0x7F)`; the counter advances on each processed power sample, including unchanged or zero power |
+| 19 | 26 | Low byte of filtered whole watts |
+| 20 | 27 | High byte of filtered whole watts |
+
+For example, 251 W is encoded as `FB 00` at payload bytes 19-20. The high bit of byte 1 marks a valid sample, distinguishing it from the initial zeroed payload. The counter wraps after 128 values; ApexDrive uses changes to track freshness, rather than treating a steady power value as stale. No speed, SOC, assist or existing distance field is repurposed.
+
+The following byte sequences are relative to the **SOC-only intermediate**, not the original vendor image. They describe the included application; bytes are in file order. The runtime address is the application offset plus `0x10050000`.
+
+| Application offset | SOC-only bytes | Included bytes | Purpose |
+| ---: | --- | --- | --- |
+| `0x10DF20` | `13 D1` | `06 D1` | Retarget suppressed-SOC early return |
+| `0x10DF26` | `10 D0` | `03 D0` | Retarget unchanged-SOC early return |
+| `0x10DF2A` | `C9 F0 AA EE 08 49 5F F0` | `20 70 7C F0 72 FB 10 BD` | Store and publish direct SOC, then return |
+| `0x10DF32` | `E2 EE 3F 21 09 06 5F F0 24 EE C8 F0 DC ED 00 06 00 0E 20 70 7C F0 65 FB` | `E1 6A 08 81 06 49 C8 74 02 0A 0A 75 4A 78 01 32 80 23 1A 43 4A 70 70 47` | Capture filtered power, preserve display-state store, and update payload bytes and sequence |
+| `0x10DF50` | `00 00 80 3F` | `6E 94 20 F0` | Replace custom SOC float constant with little-endian payload address `0xF020946E` |
+| `0x110DB8` | `E1 6A 08 81` | `FD F7 BB F8` | Call the capture helper immediately after the power filter |
+| `0x147B54` | `4D 70` | `C0 46` | Stop clearing the sequence byte when building the BLE payload |
+| `0x147BDC` | `28 0A F5 74 30 75` | `C0 46 C0 46 C0 46` | Stop clearing the two power bytes when building the BLE payload |
+
+`C0 46` is a classic Thumb `MOV r8, r8` NOP supported by the MT2502's ARM926 core. `BF 00`, a newer Thumb NOP encoding, is not valid for this core and must not be substituted. An earlier experimental candidate using it failed on BLE pairing; the precise cause was not confirmed by a fault trace. The included bytes were checked against an independent ARM926 assembler and exercised in offline tests, which do not replace hardware validation.
+
+One-watt display steps arise from the display's moving average of coarse 10 W input samples. They do not imply 1 W instantaneous sensor resolution or measurement accuracy. The packet format is experimental and may not be understood by other BLE applications.
 
 ## Required Motor Firmware
 
-Build the matching TSDZ2 firmware from the compatible fork with:
+Build the matching TSDZ2 firmware from [TSDZ2-Smart-EBike-EKD01](https://github.com/j4ckp0t85/TSDZ2-Smart-EBike-EKD01) with:
 
 ```c
 #define EKD01_SOC_PERCENT_MODE 1
@@ -50,7 +84,7 @@ In JavaConfigurator, this is the **Direct 1% SOC (patched N22 only)** option und
 
 The motor sends the existing 9-byte UART packet with the battery field encoded as an integer percentage from 0 to 100. The patched N22 consumes that value. The retired 24-byte extension is not used. Do not enable direct-percentage mode with an unmodified N22 display: it may interpret the value using the old scale and show an incorrect reading. Likewise, the patched display paired with the old motor format may still show only 0-12%.
 
-This repository contains the display package, not the matching motor firmware source or a ready-to-flash motor image. Obtain and build that firmware separately from the compatible TSDZ2 firmware project.
+This repository contains the display package, not the matching motor firmware source or a ready-to-flash motor image. Obtain and build that firmware separately from the linked custom motor firmware project. Install a compatible [ApexDrive 2.3 or greater](https://github.com/j4ckp0t85/apex-drive) build containing the power-extension decoder to view the BLE power value.
 
 ## Included Display Package
 
@@ -59,7 +93,7 @@ The `EKD01_UART_TSE_N22_PERCENT/` directory contains the N22 package configurati
 The patched main application has SHA-256:
 
 ```text
-9478720ca0510e7e76f2124fe0eca4f974c3216e6e0d4374b9bf74d411b139c4
+a9a3c8093e29b21795ad8e41bd0d5fc59e73f0d8a0635744b7ff6ab1d287675b
 ```
 
 For comparison, the unmodified application used as the patch baseline had SHA-256:
