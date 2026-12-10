@@ -72,6 +72,16 @@ The following byte sequences are relative to the **SOC-only intermediate**, not 
 
 One-watt display steps arise from the display's moving average of coarse 10 W input samples. They do not imply 1 W instantaneous sensor resolution or measurement accuracy. The packet format is experimental and may not be understood by other BLE applications.
 
+## Extended BLE Telemetry (`0x060A`, Experimental)
+
+An extended N22 patch (`tools/patch_ekd01_extended.py` in the motor firmware repo, built from the Power-v2 baseline) adds a dedicated 33-byte BLE notification (`55 AA 18 10 11 06 0A ...`, payload length 24, magic `0xE1`) pushed at 1 Hz on idle 250 ms timer ticks once the motor sends `0x44`/`0x45`/`0x46` UART frames (`EKD01_EXTENDED_TELEMETRY=1`):
+
+- **0x44 (5 Hz):** Hardware Pedal Cadence (RPM), Rider Power (W), Live Load Battery Voltage (0.1 V), Measured Battery Current (0.1 A), and `flags_0` (active OSF riding mode, street mode, startup boost, torque adv, brake).
+- **0x45 (2.5 Hz):** PWM Duty (`0..255`), Motor ERPS, Pedal Torque Delta, Optional Motor Temp (°C or `0xFF` = N/A), `flags_1` (startup assist, w/o pedal, err override, FW, walk, cruise, L5, LVC), and battery gauge/caps.
+- **0x46 (2.5 Hz):** Session Consumed Wh (`0.1 Wh`), Total Wh (`0.1 Wh`), Controller 0.1% SOC, and System State.
+
+If paired with a motor firmware without `EKD01_EXTENDED_TELEMETRY`, N22 suppresses `0x060A` and behaves identically to the Power-v2 + 1% SOC image.
+
 ## Required Motor Firmware
 
 Build the matching TSDZ2 firmware from [TSDZ2-Smart-EBike-EKD01](https://github.com/j4ckp0t85/TSDZ2-Smart-EBike-EKD01) with:
