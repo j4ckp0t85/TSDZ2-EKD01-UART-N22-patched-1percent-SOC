@@ -1,6 +1,6 @@
 # TSDZ2 / EKD01 N22: 1% Battery SOC and BLE Power
 
-This repository contains an experimental patch for one Tongsheng EKD01 display firmware: `EKD01_TB_N22` on the MT2502 platform. It changes how the N22 application interprets the battery value received from a compatible TSDZ2 controller, allowing the display and its BLE telemetry to report integer percentages instead of the stock 0-12 scale. It also forwards the display's filtered electrical power to compatible BLE clients in whole watts.
+This repository contains an experimental patch for one Tongsheng EKD01 display firmware: `EKD01_TB_N22` on the MT2502 platform. It changes how the N22 application interprets the battery value received from a compatible TSDZ2 controller, allowing the display and its BLE telemetry to report integer percentages instead of the stock 0-12 scale. It also forwards the display's filtered electrical power to compatible BLE clients in whole watts, and adds extended motor telemetry. The included image also lets the apps select motor programs directly, without light on/off sequences; see [Direct Program Commands](#direct-program-commands-experimental).
 
 This is a paired modification. It requires both the patched N22 display application in this repository and the [custom TSDZ2 motor firmware](https://github.com/j4ckp0t85/TSDZ2-Smart-EBike-EKD01), built with `EKD01_SOC_PERCENT_MODE` enabled. Neither side alone provides the intended 1% SOC result. For the BLE power extension, use [ApexDrive 2.3 or greater](https://github.com/j4ckp0t85/apex-drive) with a build that includes the N22 power-extension decoder; the version number alone does not identify whether an older 2.3 build includes it.
 
@@ -35,7 +35,7 @@ The offsets below are relative to the 4,403,404-byte N22 application file `EKD01
 | Default | `0x110FBE` | `0C 20` | `64 20` | Change the clamp value from 12 to 100 |
 | Default | `0x110FF8` | `55 55 05 41` | `00 00 80 3F` | Change the float scale from about 8.33333 to 1.0 |
 
-The earlier SOC-only intermediate also replaced the custom float constant at `0x10DF50` with `00 00 80 3F` (1.0), for six sites and 12 changed byte positions overall. The included SOC + power image instead uses the already filtered integer directly in the custom callback, freeing its conversion code and constant for the power extension. The default callback retains its 1.0 scale. The included image differs by 50 byte positions from the SOC-only intermediate. These checks are not a substitute for testing other display revisions.
+The earlier SOC-only intermediate also replaced the custom float constant at `0x10DF50` with `00 00 80 3F` (1.0), for six sites and 12 changed byte positions overall. The SOC + power image, on which the later images are built, instead uses the already filtered integer directly in the custom callback, freeing its conversion code and constant for the power extension. The default callback retains its 1.0 scale. It differs by 50 byte positions from the SOC-only intermediate. These checks are not a substitute for testing other display revisions.
 
 ## BLE Electrical Power
 
@@ -55,7 +55,7 @@ The BLE primary frame keeps its existing 21-byte payload and checksum. The exten
 
 For example, 251 W is encoded as `FB 00` at payload bytes 19-20. The high bit of byte 1 marks a valid sample, distinguishing it from the initial zeroed payload. The counter wraps after 128 values; ApexDrive uses changes to track freshness, rather than treating a steady power value as stale. No speed, SOC, assist or existing distance field is repurposed.
 
-The following byte sequences are relative to the **SOC-only intermediate**, not the original vendor image. They describe the included application; bytes are in file order. The runtime address is the application offset plus `0x10050000`.
+The following byte sequences are relative to the **SOC-only intermediate**, not the original vendor image. They describe the SOC + power image and are unchanged in the later images; bytes are in file order. The runtime address is the application offset plus `0x10050000`.
 
 | Application offset | SOC-only bytes | Included bytes | Purpose |
 | ---: | --- | --- | --- |
@@ -82,15 +82,76 @@ An extended N22 patch (`tools/patch_ekd01_extended.py` in the motor firmware rep
 
 If paired with a motor firmware without `EKD01_EXTENDED_TELEMETRY`, N22 suppresses `0x060A` and behaves identically to the Power-v2 + 1% SOC image.
 
+## Direct Program Commands (Experimental)
+
+Without this patch, ApexDrive selects a motor program by switching the lights on and off in a fixed sequence. With it, the program goes from the app to the motor in one command, without touching the lights:
+
+1. The app writes two bytes to the new BLE register `0xB0`: the command and its bitwise complement.
+2. The display copies them into bytes 2 and 4 of the 7-byte `0x59` frame it already sends to the motor every 100 ms. N22 otherwise leaves these bytes at zero.
+3. The motor applies the command after two identical frames in a row.
+4. The app reads the new state from the extended telemetry (`0x060A`).
+
+| Programs | ApexDrive | ApexGo | Tested |
+| --- | :---: | :---: | --- |
+| Power, Torque, Cadence, eMTB, Hybrid, Cruise | Yes | Yes | Mode changes confirmed on the bike |
+| Street mode, startup boost, advanced torque sensor, startup assist, assist without pedalling, assist with sensor error | Yes | No | Emulation only |
+| Save settings | Yes | No | Emulation only; the motor does not report it back |
+
+All three parts are needed: this display image, motor firmware with `EKD01_EXTENDED_TELEMETRY`, and an app build with direct command support. The apps use direct commands only while the motor reports extended telemetry. If any part is missing, ApexDrive uses the light sequence as before, and ApexGo cannot change the program. With motor firmware that lacks direct commands, the display otherwise works like the extended telemetry image. A direct command does not change the assist level, while the light sequence does.
+
+The apps change programs only while the bike is stopped. The display does not enforce this, and the motor enforces it only for Save, so other BLE clients must check the speed themselves.
+
+### Building This Image
+
+This is the image in `EKD01_UART_TSE_N22_PERCENT/`, so you don't need to build it. To reproduce it, take that folder as it was in commit `9b0d53e` (extended telemetry) and run `tools/patch_ekd01_direct.py` from the motor firmware repository (Python with the `unicorn` package):
+
+```text
+python tools/patch_ekd01_direct.py "<path to the extended telemetry package>" --output-dir "<new empty folder>"
+```
+
+The tool accepts only that application, checks the result in emulation and never flashes hardware. Compare the SHA-256 it prints with the table under [Included Display Package](#included-display-package).
+
+### Protocol
+
+| Step | Bytes |
+| --- | --- |
+| App to display | `55 AA 02 11 A5 02 B0 <cmd> <~cmd> <crc16>` |
+| Display to app | `55 AA 01 A5 11 05 B0 <status> <crc16>` |
+
+Status `0` means accepted, `1` wrong length or complement, and `2` unknown register (N22 without this patch). Accepted means that the display will forward the command, not that the motor has applied it.
+
+`cmd` holds a sequence number in bits 7-5 and the operation in bits 4-0. The motor runs a command only when the value changes, so each request needs a new sequence number. Operations set a state and never toggle it:
+
+| Operation | Program |
+| --- | --- |
+| `0x01`-`0x06` | Power, Torque, Cadence, eMTB, Hybrid, Cruise |
+| `0x08` / `0x09` | Street mode off / on |
+| `0x0A` / `0x0B` | Startup boost off / on |
+| `0x0C` / `0x0D` | Advanced torque sensor off / on |
+| `0x0E` / `0x0F` | Startup assist off / on |
+| `0x10` / `0x11` | Assist without pedalling off / on |
+| `0x12` / `0x13` | Assist with sensor error off / on |
+| `0x1F` | Save settings, only with the wheel and motor stopped |
+
+The patch changes 50 byte positions of the extended telemetry image, at two sites:
+
+| Application offset | Extended telemetry bytes | Direct command bytes | Purpose |
+| ---: | --- | --- | --- |
+| `0x0FDBD4` | `C0 46` repeated 24 times | `B0 28 03 D0 10 B5 1B F1 7D FB 10 BD 02 29 0A D1 10 78 51 78 03 00 4B 40 FF 2B 04 D1 03 4B 98 70 19 71 00 20 70 47 01 20 70 47 C0 46 44 39 21 F0` | Handle register `0xB0`; pass every other register to the original handler |
+| `0x20E060` | `0B F0 3A F9` | `EF F6 B8 FD` | Send register writes through the new code |
+
 ## Required Motor Firmware
 
 Build the matching TSDZ2 firmware from [TSDZ2-Smart-EBike-EKD01](https://github.com/j4ckp0t85/TSDZ2-Smart-EBike-EKD01) with:
 
 ```c
 #define EKD01_SOC_PERCENT_MODE 1
+#define EKD01_EXTENDED_TELEMETRY 1 // optional: extended telemetry and direct commands
 ```
 
 In JavaConfigurator, this is the **Direct 1% SOC (patched N22 only)** option under **Basic settings > Display settings** for TSDZ2 + EKD01. `Compile & Flash` builds/updates the motor firmware; it does not patch or update the display. This option is off by default for stock displays. Load the intended preset before enabling it and confirm the generated setting afterwards.
+
+`EKD01_EXTENDED_TELEMETRY` requires `EKD01_SOC_PERCENT_MODE`. In motor firmware versions that support direct commands, it also enables them; define `EKD01_DIRECT_COMMAND` as `0` to leave them out. In JavaConfigurator, the option is **Extended BLE telemetry (patched N22)**.
 
 The motor sends the existing 9-byte UART packet with the battery field encoded as an integer percentage from 0 to 100. The patched N22 consumes that value. The retired 24-byte extension is not used. Do not enable direct-percentage mode with an unmodified N22 display: it may interpret the value using the old scale and show an incorrect reading. Likewise, the patched display paired with the old motor format may still show only 0-12%.
 
@@ -100,17 +161,17 @@ This repository contains the display package, not the matching motor firmware so
 
 The `EKD01_UART_TSE_N22_PERCENT/` directory contains the N22 package configuration, the required boot components, an auxiliary platform data file, and the patched main application. The configuration references the main application and boot components by the filenames present in that directory.
 
-The patched main application has SHA-256:
+Each image builds on the previous one. Check the SHA-256 of `EKD01_TB_PCB01_gsm_MT2502_S00.EKD01_TB_N22.bin` to see which one you have:
 
-```text
-a9a3c8093e29b21795ad8e41bd0d5fc59e73f0d8a0635744b7ff6ab1d287675b
-```
+| Image | SHA-256 | In this repository |
+| --- | --- | --- |
+| Unmodified N22 | `36dc7fe8716e30dd95f787aa2d96559643768679867bae9d0ffc290db02b3eb4` | No |
+| 1% SOC | `9478720ca0510e7e76f2124fe0eca4f974c3216e6e0d4374b9bf74d411b139c4` | Git history (`22a4c75`) |
+| 1% SOC + power | `a9a3c8093e29b21795ad8e41bd0d5fc59e73f0d8a0635744b7ff6ab1d287675b` | Git history (`b5ea29b`) |
+| 1% SOC + power + extended telemetry | `9c8ec301a7da75cc3d5395380eedb996b93d6b92980e718c1eb6bab2ccaeab05` | Git history (`9b0d53e`) |
+| All of the above + direct commands | `17c0622d540749f9fef08a8e8d133c4af22ff28bf83ebe925303ce3d1373e79f` | **Included** |
 
-For comparison, the unmodified application used as the patch baseline had SHA-256:
-
-```text
-36dc7fe8716e30dd95f787aa2d96559643768679867bae9d0ffc290db02b3eb4
-```
+The images differ only in this file; the other files in the package are the same.
 
 The tested application is specific to the `EKD01_TB_N22` build. Do not assume it is compatible with other EKD01 models, display hardware revisions, or firmware versions.
 
